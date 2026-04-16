@@ -1,0 +1,1150 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Bunny Challenge</title>
+<style>
+  html, body {
+    margin: 0; padding: 0; background: #000; overflow: hidden;
+    width: 100%; height: 100%;
+    font-family: 'Courier New', monospace;
+  }
+  body { display: flex; align-items: center; justify-content: center; }
+  canvas {
+    image-rendering: pixelated;
+    image-rendering: crisp-edges;
+    -ms-interpolation-mode: nearest-neighbor;
+    display: block;
+    background: #000;
+  }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+(() => {
+  // ---------- CANVAS ----------
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  const W = 320, H = 200;
+  canvas.width = W; canvas.height = H;
+  ctx.imageSmoothingEnabled = false;
+
+  function resize() {
+    const s = Math.max(1, Math.floor(Math.min(window.innerWidth / W, window.innerHeight / H)));
+    canvas.style.width = (W * s) + 'px';
+    canvas.style.height = (H * s) + 'px';
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  // ---------- INPUT ----------
+  const keys = {};
+  let pendingStart = false;
+  window.addEventListener('keydown', e => {
+    keys[e.code] = true;
+    if (['ArrowUp','ArrowDown','Space','Enter'].includes(e.code)) {
+      e.preventDefault();
+      if (game.state === 'title' || game.state === 'hit' || game.state === 'win') {
+        pendingStart = true;
+      }
+    }
+  });
+  window.addEventListener('keyup', e => { keys[e.code] = false; });
+
+  // Basic touch: tap top half = jump, bottom half = duck
+  let touchAction = null;
+  canvas.addEventListener('touchstart', e => {
+    e.preventDefault();
+    const t = e.touches[0];
+    const r = canvas.getBoundingClientRect();
+    const y = t.clientY - r.top;
+    if (y < r.height / 2) { keys['ArrowUp'] = true; touchAction = 'up'; }
+    else { keys['ArrowDown'] = true; touchAction = 'down'; }
+    if (game.state !== 'playing') pendingStart = true;
+  }, { passive: false });
+  canvas.addEventListener('touchend', e => {
+    e.preventDefault();
+    if (touchAction === 'up') keys['ArrowUp'] = false;
+    if (touchAction === 'down') keys['ArrowDown'] = false;
+    touchAction = null;
+  }, { passive: false });
+
+  // ---------- AUDIO ----------
+  let audioCtx = null;
+  let masterGain = null;
+  function initAudio() {
+    if (audioCtx) return;
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    masterGain = audioCtx.createGain();
+    masterGain.gain.value = 0.5;
+    masterGain.connect(audioCtx.destination);
+  }
+  function tone(freq, dur, type, vol, attack = 0.005, release = 0.04) {
+    if (!audioCtx) return;
+    const o = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    o.type = type; o.frequency.value = freq;
+    o.connect(g); g.connect(masterGain);
+    const t = audioCtx.currentTime;
+    g.gain.setValueAtTime(0, t);
+    g.gain.linearRampToValueAtTime(vol, t + attack);
+    g.gain.setValueAtTime(vol, t + Math.max(attack, dur - release));
+    g.gain.linearRampToValueAtTime(0, t + dur);
+    o.start(t); o.stop(t + dur + 0.02);
+  }
+  function noise(dur, vol, filterFreq, filterType = 'bandpass') {
+    if (!audioCtx) return;
+    const len = Math.max(1, Math.floor(audioCtx.sampleRate * dur));
+    const buf = audioCtx.createBuffer(1, len, audioCtx.sampleRate);
+    const d = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+    const src = audioCtx.createBufferSource();
+    src.buffer = buf;
+    const f = audioCtx.createBiquadFilter();
+    f.type = filterType; f.frequency.value = filterFreq;
+    const g = audioCtx.createGain();
+    const t = audioCtx.currentTime;
+    g.gain.setValueAtTime(vol, t);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    src.connect(f); f.connect(g); g.connect(masterGain);
+    src.start(t);
+  }
+  function sfxJump()  { tone(520, 0.06, 'square', 0.18); setTimeout(() => tone(780, 0.08, 'square', 0.14), 40); }
+  function sfxDuck()  { tone(260, 0.08, 'square', 0.14); }
+  function sfxThrow() { noise(0.12, 0.12, 2800); }
+  function sfxHit()   {
+    for (let i = 0; i < 8; i++) setTimeout(() => tone(260 - i * 22, 0.08, 'sawtooth', 0.18), i * 45);
+    noise(0.5, 0.25, 300, 'lowpass');
+  }
+  function sfxWin()   {
+    [523, 659, 784, 1047, 1319].forEach((f, i) => setTimeout(() => tone(f, 0.18, 'square', 0.16), i * 110));
+  }
+  function sfxCrunch() { noise(0.25, 0.3, 400, 'lowpass'); setTimeout(() => noise(0.2, 0.25, 600, 'lowpass'), 200); }
+
+  // Music engine: step sequencer, layers based on intensity
+  const music = { playing: false, step: 0, nextNote: 0 };
+  // C minor-ish pentatonic for a moody retro vibe
+  const bassSeq  = [65.41, 65.41, 49.00, 65.41, 65.41, 73.42, 49.00, 58.27]; // C2 C2 G1 C2 C2 D2 G1 Bb1
+  const arpSeq   = [130.81, 155.56, 196.00, 233.08]; // C3 Eb3 G3 Bb3
+  const melSeq   = [523.25, 622.25, 783.99, 698.46, 622.25, 523.25, 466.16, 392.00];
+  const tensionSeq = [65.41, 69.30, 73.42, 77.78];
+  function tickMusic() {
+    if (!music.playing || !audioCtx) return;
+    const now = audioCtx.currentTime;
+    const bpm = 144;
+    const step = 60 / bpm / 2; // 8th notes
+    while (music.nextNote < now + 0.1) {
+      const s = music.step;
+      const t = music.nextNote;
+      const intensity = game.intensity;
+
+      // Bass
+      scheduleTone(bassSeq[s % 8], step * 0.9, 'triangle', 0.18, t);
+      // Kick
+      if (s % 4 === 0) scheduleNoise(0.08, 0.22, 110, 'lowpass', t);
+      // Hat
+      if (intensity > 0.2 && s % 2 === 1) scheduleNoise(0.03, 0.05, 9000, 'highpass', t);
+      // Arpeggio
+      if (intensity > 0.35) scheduleTone(arpSeq[s % 4] * 2, step * 0.7, 'square', 0.06, t);
+      // Melody
+      if (intensity > 0.6 && s % 2 === 0) scheduleTone(melSeq[(s / 2) % 8], step * 1.4, 'square', 0.08, t);
+      // Tension drone
+      if (intensity > 0.85) scheduleTone(tensionSeq[s % 4], step * 1.8, 'sawtooth', 0.05, t);
+      // Snare-ish on 3
+      if (intensity > 0.4 && s % 4 === 2) scheduleNoise(0.08, 0.12, 3000, 'bandpass', t);
+
+      music.step++;
+      music.nextNote += step;
+    }
+  }
+  function scheduleTone(freq, dur, type, vol, t) {
+    const o = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    o.type = type; o.frequency.value = freq;
+    o.connect(g); g.connect(masterGain);
+    g.gain.setValueAtTime(0, t);
+    g.gain.linearRampToValueAtTime(vol, t + 0.005);
+    g.gain.setValueAtTime(vol, t + Math.max(0.01, dur - 0.04));
+    g.gain.linearRampToValueAtTime(0, t + dur);
+    o.start(t); o.stop(t + dur + 0.02);
+  }
+  function scheduleNoise(dur, vol, freq, fType, t) {
+    const len = Math.max(1, Math.floor(audioCtx.sampleRate * dur));
+    const buf = audioCtx.createBuffer(1, len, audioCtx.sampleRate);
+    const d = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+    const src = audioCtx.createBufferSource();
+    src.buffer = buf;
+    const f = audioCtx.createBiquadFilter();
+    f.type = fType; f.frequency.value = freq;
+    const g = audioCtx.createGain();
+    g.gain.setValueAtTime(vol, t);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    src.connect(f); f.connect(g); g.connect(masterGain);
+    src.start(t);
+  }
+
+  // ---------- SPRITES ----------
+  // Color palettes
+  const PAL = {
+    '.': null,
+    'W': '#fefbf4', // fur bright
+    'C': '#efe4ce', // fur cream shade
+    'P': '#ffb4c6', // pink ear
+    'K': '#2a1c18', // outline/dark
+    'E': '#1a1a1a', // eye
+    'N': '#d4a078', // paw
+    'B': '#5b3a1f', // chocolate dark
+    'b': '#7a4e29', // chocolate mid
+    'F': '#fff8b5', // foil yellow
+    'f': '#ffd85a', // foil shine
+    'G': '#9fa0a2', // stone gray
+    'g': '#707174', // stone dark
+    's': '#c8c9cb', // stone light
+    'T': '#ffffff', // tail white
+    'R': '#ff6aa1', // ribbon
+  };
+
+  function drawSprite(sprite, x, y, scale, flip) {
+    const h = sprite.length;
+    const w = sprite[0].length;
+    for (let r = 0; r < h; r++) {
+      const row = sprite[r];
+      for (let c = 0; c < w; c++) {
+        const ch = row[c];
+        if (ch === '.' || !PAL[ch]) continue;
+        ctx.fillStyle = PAL[ch];
+        const cx = flip ? (w - 1 - c) : c;
+        ctx.fillRect(Math.floor(x + cx * scale), Math.floor(y + r * scale), scale, scale);
+      }
+    }
+  }
+
+  // Player bunny from behind (14w × 18h), two run frames + duck
+  const SPR_PLAYER_RUN_A = [
+    ".WWW..WWW.....",
+    ".WPW..WPW.....",
+    ".WPW..WPW.....",
+    ".WWW..WWW.....",
+    "..WWWWWWWW....",
+    ".WWWWWWWWWW...",
+    ".WWWWWWWWWW...",
+    "WWWWWWWWWWWW..",
+    "WWWWWTTTWWWW..",
+    "WWWWWTTTWWWW..",
+    "WWWWWWWWWWWW..",
+    "WWWWWWWWWWWW..",
+    ".WWWWWWWWWW...",
+    "..WW....WW....",
+    "..WW....NN....",
+    "..WW....NN....",
+    "..NN..........",
+    "..NN..........",
+  ];
+  const SPR_PLAYER_RUN_B = [
+    ".WWW..WWW.....",
+    ".WPW..WPW.....",
+    ".WPW..WPW.....",
+    ".WWW..WWW.....",
+    "..WWWWWWWW....",
+    ".WWWWWWWWWW...",
+    ".WWWWWWWWWW...",
+    "WWWWWWWWWWWW..",
+    "WWWWWTTTWWWW..",
+    "WWWWWTTTWWWW..",
+    "WWWWWWWWWWWW..",
+    "WWWWWWWWWWWW..",
+    ".WWWWWWWWWW...",
+    "..WW....WW....",
+    "..NN....WW....",
+    "..NN....WW....",
+    "..........NN..",
+    "..........NN..",
+  ];
+  const SPR_PLAYER_DUCK = [
+    "..............",
+    "..WW......WW..",
+    "..WP......WP..",
+    "..WW......WW..",
+    "..WWWWWWWWWW..",
+    ".WWWWWWWWWWWW.",
+    "WWWWWWWWWWWWWW",
+    "WWWWWTTTTWWWWW",
+    "WWWWWTTTTWWWWW",
+    "WWWWWWWWWWWWWW",
+    ".WWWWWWWWWWWW.",
+    "..WWWWWWWWWW..",
+    "..NN......NN..",
+    "..............",
+    "..............",
+    "..............",
+    "..............",
+    "..............",
+  ];
+
+  // Enemy bunny (side profile, sitting, holding egg) — facing right
+  // We'll flip for left side
+  const SPR_SIDE_BUNNY = [
+    "..WW........",
+    ".WPW........",
+    ".WPW........",
+    ".WWWWWW.....",
+    "WWWWWWW.....",
+    "WWWWWWWW....",
+    "WWWWWWWWW...",
+    "WWWWWWWWBBB.",
+    "WWWWWWWWBbB.",
+    "WWWWWWWWBBB.",
+    "WWWWWWWWW...",
+    "WWWWWWWW....",
+    "WWWWWWW.....",
+    "NN...NN.....",
+  ];
+  const SPR_SIDE_BUNNY_THROW = [
+    "..WW........",
+    ".WPW..BBB...",
+    ".WPW..BbB...",
+    ".WWWWWBBB...",
+    "WWWWWWW.....",
+    "WWWWWWWW....",
+    "WWWWWWWWW...",
+    "WWWWWWWWW...",
+    "WWWWWWWW....",
+    "WWWWWWWW....",
+    "WWWWWWWW....",
+    "WWWWWWW.....",
+    "WWWWWWW.....",
+    "NN...NN.....",
+  ];
+
+  // Chocolate egg (rotating): design a few orientations
+  const SPR_EGG_0 = [
+    "..BBB..",
+    ".BbBBB.",
+    "BBbbBBB",
+    "BbbBBBB",
+    "BBbBfBB",
+    "BBBBBBB",
+    ".BBBBB.",
+    "..BBB..",
+  ];
+  const SPR_EGG_1 = [
+    "..BBB..",
+    ".BBBbB.",
+    "BBBbbBB",
+    "BBffbBB",
+    "BBbBBBB",
+    "BbbBBBB",
+    ".BBBBB.",
+    "..BBB..",
+  ];
+  const SPR_EGG_2 = [
+    "..BBB..",
+    ".BBbBB.",
+    "BBBBbBB",
+    "BBBbBBB",
+    "BBffBBB",
+    "BBbbBBB",
+    ".BBBBB.",
+    "..BBB..",
+  ];
+  const SPR_EGG_3 = [
+    "..BBB..",
+    ".BBBBB.",
+    "BBBbbBB",
+    "BBfbBBB",
+    "BBbBbBB",
+    "BBBBbBB",
+    ".BBBBB.",
+    "..BBB..",
+  ];
+  const EGG_FRAMES = [SPR_EGG_0, SPR_EGG_1, SPR_EGG_2, SPR_EGG_3];
+
+  // ---------- GAME STATE ----------
+  const GROUND_Y = H - 46;  // player feet line
+  const LEVEL_TIME = 30;
+  const game = {
+    state: 'title',
+    progress: 0,
+    elapsed: 0,
+    intensity: 0,
+    scroll: 0,
+    player: { x: W / 2, y: GROUND_Y, vy: 0, onGround: true, ducking: false, frame: 0, animT: 0 },
+    eggs: [],
+    throwFlashes: [], // {side, slotIndex, ttl}
+    hitTimer: 0,
+    winTimer: 0,
+    endPhase: 0, // ending stage
+    lastEggSpawn: 0,
+    flashFrame: 0,
+  };
+
+  function reset() {
+    game.state = 'playing';
+    game.progress = 0;
+    game.elapsed = 0;
+    game.intensity = 0.1;
+    game.scroll = 0;
+    game.player.y = GROUND_Y;
+    game.player.vy = 0;
+    game.player.onGround = true;
+    game.player.ducking = false;
+    game.player.frame = 0;
+    game.player.animT = 0;
+    game.eggs = [];
+    game.throwFlashes = [];
+    game.lastEggSpawn = 0.5;
+    game.winTimer = 0;
+    game.endPhase = 0;
+    if (audioCtx) {
+      music.playing = true;
+      music.step = 0;
+      music.nextNote = audioCtx.currentTime + 0.05;
+    }
+  }
+
+  // ---------- UPDATE ----------
+  function update(dt) {
+    if (game.state === 'title') {
+      if (pendingStart) { initAudio(); pendingStart = false; reset(); }
+      return;
+    }
+    if (game.state === 'hit') {
+      game.hitTimer -= dt;
+      if (game.hitTimer <= 0 && pendingStart) { pendingStart = false; reset(); }
+      return;
+    }
+    if (game.state === 'win') {
+      game.winTimer += dt;
+      // phases: 0 (run to mouth, 0-1.5s), 1 (fade, 1.5-2.5s), 2 (reveal, 2.5+)
+      if (game.winTimer < 1.5) game.endPhase = 0;
+      else if (game.winTimer < 2.5) game.endPhase = 1;
+      else {
+        if (game.endPhase !== 2) sfxCrunch();
+        game.endPhase = 2;
+      }
+      // Allow restart from reveal
+      if (game.endPhase === 2 && pendingStart) { pendingStart = false; game.state = 'title'; }
+      return;
+    }
+
+    // PLAYING
+    game.elapsed += dt;
+    game.progress = Math.min(1, game.elapsed / LEVEL_TIME);
+    game.intensity = 0.1 + game.progress * 0.95;
+    game.scroll += dt * (60 + game.progress * 40);
+
+    const p = game.player;
+
+    // Jump
+    if (keys['ArrowUp'] && p.onGround && !p.ducking) {
+      p.vy = -240;
+      p.onGround = false;
+      sfxJump();
+    }
+    const wantsDuck = keys['ArrowDown'] && p.onGround;
+    if (wantsDuck && !p.ducking) sfxDuck();
+    p.ducking = wantsDuck;
+
+    p.vy += 780 * dt;
+    p.y += p.vy * dt;
+    if (p.y >= GROUND_Y) { p.y = GROUND_Y; p.vy = 0; p.onGround = true; }
+
+    // Animate
+    p.animT += dt;
+    const animSpeed = p.onGround ? (p.ducking ? 0.22 : 0.09) : 1;
+    if (p.animT > animSpeed) { p.frame = (p.frame + 1) % 2; p.animT = 0; }
+
+    // Spawn eggs
+    const spawnInterval = Math.max(0.95, 1.6 - game.progress * 0.55);
+    game.lastEggSpawn -= dt;
+    if (game.lastEggSpawn <= 0) {
+      game.lastEggSpawn = spawnInterval * (0.75 + Math.random() * 0.5);
+      spawnEgg();
+    }
+
+    // Update eggs
+    for (const e of game.eggs) {
+      e.x += e.vx * dt;
+      e.rot = (e.rot + dt * 14) % EGG_FRAMES.length;
+    }
+    game.eggs = game.eggs.filter(e => e.x > -20 && e.x < W + 20);
+
+    // Update throw flashes
+    for (const f of game.throwFlashes) f.ttl -= dt;
+    game.throwFlashes = game.throwFlashes.filter(f => f.ttl > 0);
+
+    // Collision
+    const hitH = p.ducking ? 11 : 22;
+    const hitYtop = p.y - hitH;
+    const pb = { x: p.x - 5, y: hitYtop, w: 10, h: hitH };
+    for (const e of game.eggs) {
+      const eb = { x: e.x - 3, y: e.y - 3, w: 6, h: 6 };
+      if (pb.x < eb.x + eb.w && pb.x + pb.w > eb.x &&
+          pb.y < eb.y + eb.h && pb.y + pb.h > eb.y) {
+        game.state = 'hit';
+        game.hitTimer = 1.4;
+        music.playing = false;
+        sfxHit();
+        return;
+      }
+    }
+
+    // Win: reach end
+    if (game.progress >= 1) {
+      game.state = 'win';
+      game.winTimer = 0;
+      music.playing = false;
+      sfxWin();
+    }
+
+    tickMusic();
+  }
+
+  function spawnEgg() {
+    const fromLeft = Math.random() < 0.5;
+    const high = Math.random() < 0.5;
+    // HIGH egg flies at head height — must DUCK
+    // LOW egg flies at knee height — must JUMP
+    const y = high ? GROUND_Y - 18 : GROUND_Y - 3;
+    const x = fromLeft ? -8 : W + 8;
+    const vx = (fromLeft ? 1 : -1) * (190 + game.progress * 30);
+    game.eggs.push({ x, y, vx, rot: 0, high });
+    game.throwFlashes.push({ side: fromLeft ? 'L' : 'R', ttl: 0.2 });
+    sfxThrow();
+  }
+
+  // ---------- RENDER ----------
+  function render() {
+    // Sky gradient
+    const g = ctx.createLinearGradient(0, 0, 0, H);
+    g.addColorStop(0,   '#f4b6d2');
+    g.addColorStop(0.4, '#ffd9a8');
+    g.addColorStop(0.7, '#fff1c4');
+    ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+
+    // Sun
+    ctx.fillStyle = '#fff7c2';
+    const sunX = W * 0.78, sunY = 28, sunR = 13;
+    fillCircle(sunX, sunY, sunR, '#fff7c2');
+    fillCircle(sunX, sunY, sunR - 3, '#ffe38a');
+
+    // Distant pastel clouds
+    drawClouds();
+
+    // Ground (far)
+    ctx.fillStyle = '#b89664';
+    ctx.fillRect(0, Math.floor(H * 0.56), W, H);
+    ctx.fillStyle = '#a28354';
+    ctx.fillRect(0, Math.floor(H * 0.56), W, 2);
+
+    // Distant rolling hills
+    drawHills();
+
+    // Stone bunny head in distance — sits at vanishing point, grows over time
+    drawStoneBunny();
+
+    // Causeway perspective
+    drawCauseway();
+
+    // Side bunnies — drawn from far to near
+    drawSideBunnies();
+
+    // Eggs
+    for (const e of game.eggs) drawEgg(e);
+
+    // Player
+    if (game.state === 'playing' || game.state === 'hit' ||
+        (game.state === 'win' && game.endPhase < 2)) {
+      drawPlayer();
+    }
+
+    // HIT overlay
+    if (game.state === 'hit') {
+      ctx.fillStyle = 'rgba(220,40,40,0.3)';
+      ctx.fillRect(0, 0, W, H);
+      drawText("OH NO! SCRAMBLED!", W / 2, H / 2 - 8, '#fff', true);
+      drawText("press space to retry", W / 2, H / 2 + 6, '#ffe8a0', true);
+    }
+
+    // WIN overlay
+    if (game.state === 'win') drawEnding();
+
+    // Title
+    if (game.state === 'title') drawTitle();
+
+    // UI
+    if (game.state === 'playing' || game.state === 'hit') drawUI();
+  }
+
+  function fillCircle(cx, cy, r, color) {
+    ctx.fillStyle = color;
+    const r2 = r * r;
+    for (let y = -r; y <= r; y++) {
+      for (let x = -r; x <= r; x++) {
+        if (x * x + y * y <= r2) ctx.fillRect(Math.floor(cx + x), Math.floor(cy + y), 1, 1);
+      }
+    }
+  }
+
+  function drawClouds() {
+    const t = game.scroll * 0.05;
+    const cloudPos = [[40, 24], [120, 18], [200, 30], [270, 22], [310, 14]];
+    ctx.fillStyle = '#ffffff';
+    for (const [bx, by] of cloudPos) {
+      const cx = ((bx - t) % (W + 60) + (W + 60)) % (W + 60) - 30;
+      ctx.fillRect(cx, by, 18, 4);
+      ctx.fillRect(cx + 3, by - 2, 12, 4);
+      ctx.fillRect(cx + 6, by + 2, 8, 3);
+    }
+  }
+
+  function drawHills() {
+    ctx.fillStyle = '#8fa970';
+    const baseY = Math.floor(H * 0.56);
+    for (let x = 0; x < W; x += 2) {
+      const h = Math.floor(6 + 5 * Math.sin(x * 0.06) + 3 * Math.sin(x * 0.17 + 1.2));
+      ctx.fillRect(x, baseY - h, 2, h);
+    }
+    ctx.fillStyle = '#7b9560';
+    for (let x = 0; x < W; x += 2) {
+      const h = Math.floor(3 + 2 * Math.sin(x * 0.09 + 2));
+      ctx.fillRect(x, baseY - h, 2, h);
+    }
+  }
+
+  function drawStoneBunny() {
+    const p = game.progress;
+    // In the very end / ending, override scale
+    const winT = game.state === 'win' ? Math.min(1, game.winTimer / 1.5) : 0;
+    const effP = Math.min(1, p + winT * 0.15);
+
+    const cx = Math.floor(W / 2);
+    const baseY = Math.floor(H * 0.56);
+
+    // Head dimensions scale up
+    const headW = 18 + effP * 90;
+    const headH = 22 + effP * 100;
+    const headTop = baseY - headH * 0.75;
+
+    // Ears come first (always visible)
+    const earH = 18 + effP * 72;
+    const earW = Math.max(3, Math.floor(4 + effP * 18));
+    const earGap = Math.max(2, Math.floor(headW * 0.18));
+
+    // Stone ears
+    drawStoneRect(cx - earGap - earW, headTop - earH, earW, earH);
+    drawStoneRect(cx + earGap, headTop - earH, earW, earH);
+
+    if (effP > 0.18) {
+      // Head
+      drawStoneRoundRect(cx - headW / 2, headTop, headW, headH);
+    }
+    if (effP > 0.45) {
+      // Eyes
+      const eyeS = Math.max(2, Math.floor(2 + effP * 6));
+      const eyeY = headTop + headH * 0.32;
+      ctx.fillStyle = '#2a2724';
+      ctx.fillRect(Math.floor(cx - headW * 0.22 - eyeS / 2), Math.floor(eyeY), eyeS, eyeS);
+      ctx.fillRect(Math.floor(cx + headW * 0.22 - eyeS / 2), Math.floor(eyeY), eyeS, eyeS);
+      // nose
+      ctx.fillStyle = '#5a5257';
+      const nS = Math.max(1, Math.floor(eyeS * 0.8));
+      ctx.fillRect(Math.floor(cx - nS / 2), Math.floor(headTop + headH * 0.5), nS, nS);
+    }
+    if (effP > 0.62) {
+      // Mouth opens gradually
+      const mo = Math.min(1, (effP - 0.62) / 0.38);
+      const mw = Math.floor(headW * 0.38 * mo);
+      const mh = Math.floor(headH * 0.42 * mo);
+      const mx = Math.floor(cx - mw / 2);
+      const my = Math.floor(headTop + headH * 0.62);
+      ctx.fillStyle = '#0a0607';
+      ctx.fillRect(mx, my, mw, mh);
+      // mouth interior glow (warm flicker for last second)
+      if (effP > 0.9) {
+        ctx.fillStyle = 'rgba(255,180,80,0.15)';
+        ctx.fillRect(mx + 1, my + 1, mw - 2, mh - 2);
+      }
+    }
+  }
+
+  function drawStoneRect(x, y, w, h) {
+    x = Math.floor(x); y = Math.floor(y); w = Math.floor(w); h = Math.floor(h);
+    ctx.fillStyle = '#8d8a89';
+    ctx.fillRect(x, y, w, h);
+    ctx.fillStyle = '#6e6a68';
+    ctx.fillRect(x, y + h - 2, w, 2);
+    ctx.fillStyle = '#a8a5a3';
+    ctx.fillRect(x + 1, y, w - 2, 1);
+    // speckle
+    for (let i = 0; i < w * h / 12; i++) {
+      const px = x + (i * 37) % w;
+      const py = y + (i * 19) % h;
+      ctx.fillRect(px, py, 1, 1);
+    }
+  }
+
+  function drawStoneRoundRect(x, y, w, h) {
+    x = Math.floor(x); y = Math.floor(y); w = Math.floor(w); h = Math.floor(h);
+    ctx.fillStyle = '#8d8a89';
+    ctx.fillRect(x + 1, y, w - 2, h);
+    ctx.fillRect(x, y + 1, w, h - 2);
+    ctx.fillStyle = '#6e6a68';
+    ctx.fillRect(x + 1, y + h - 2, w - 2, 2);
+    ctx.fillStyle = '#a8a5a3';
+    ctx.fillRect(x + 2, y, w - 4, 1);
+    // crack lines
+    ctx.fillStyle = '#6e6a68';
+    for (let i = 1; i < 4; i++) {
+      const cy = Math.floor(y + h * i / 4);
+      ctx.fillRect(x + Math.floor(w * 0.1), cy, Math.floor(w * 0.15), 1);
+    }
+  }
+
+  function drawCauseway() {
+    const horizonY = Math.floor(H * 0.56);
+    const bottomY = H;
+    const hw = 24, bw = 260;
+    // Main causeway fill
+    ctx.fillStyle = '#d9b681';
+    ctx.beginPath();
+    ctx.moveTo(W / 2 - hw / 2, horizonY);
+    ctx.lineTo(W / 2 + hw / 2, horizonY);
+    ctx.lineTo(W / 2 + bw / 2, bottomY);
+    ctx.lineTo(W / 2 - bw / 2, bottomY);
+    ctx.closePath();
+    ctx.fill();
+    // Edge stones
+    ctx.fillStyle = '#a68453';
+    ctx.beginPath();
+    ctx.moveTo(W / 2 - hw / 2 - 1, horizonY);
+    ctx.lineTo(W / 2 - hw / 2 + 1, horizonY);
+    ctx.lineTo(W / 2 - bw / 2 + 8, bottomY);
+    ctx.lineTo(W / 2 - bw / 2 - 4, bottomY);
+    ctx.closePath();
+    ctx.fill();
+    ctx.beginPath();
+    ctx.moveTo(W / 2 + hw / 2 - 1, horizonY);
+    ctx.lineTo(W / 2 + hw / 2 + 1, horizonY);
+    ctx.lineTo(W / 2 + bw / 2 + 4, bottomY);
+    ctx.lineTo(W / 2 + bw / 2 - 8, bottomY);
+    ctx.closePath();
+    ctx.fill();
+
+    // Perspective stripes (scrolling)
+    const stripes = 14;
+    const phase = (game.scroll * 0.02) % 1;
+    ctx.strokeStyle = '#a6824f';
+    ctx.lineWidth = 1;
+    for (let i = 0; i < stripes; i++) {
+      const t = (i + phase) / stripes;
+      const tp = Math.pow(t, 2.4);
+      const y = Math.floor(horizonY + (bottomY - horizonY) * tp);
+      const w = hw + (bw - hw) * tp;
+      ctx.globalAlpha = 0.3 + 0.4 * tp;
+      ctx.beginPath();
+      ctx.moveTo(Math.floor(W / 2 - w / 2), y);
+      ctx.lineTo(Math.floor(W / 2 + w / 2), y);
+      ctx.stroke();
+    }
+    ctx.globalAlpha = 1;
+
+    // Center dashed line
+    ctx.strokeStyle = '#c09562';
+    for (let i = 0; i < 10; i++) {
+      const t = ((i + phase * 2) / 10);
+      const tp = Math.pow(t, 2.4);
+      if (tp < 0.02) continue;
+      const y = Math.floor(horizonY + (bottomY - horizonY) * tp);
+      ctx.fillStyle = '#b89560';
+      ctx.fillRect(W / 2 - 1, y, 2, Math.max(1, Math.floor(tp * 3)));
+    }
+  }
+
+  function drawSideBunnies() {
+    const horizonY = Math.floor(H * 0.56);
+    const bottomY = H;
+    const slots = 10;
+    const phase = (game.scroll * 0.008) % 1;
+    const flashL = game.throwFlashes.find(f => f.side === 'L');
+    const flashR = game.throwFlashes.find(f => f.side === 'R');
+
+    // Draw from farthest to nearest
+    const arr = [];
+    for (let i = 0; i < slots; i++) {
+      const t = ((i + phase) / slots);
+      if (t < 0.04) continue;
+      arr.push(t);
+    }
+    arr.sort((a, b) => a - b); // small t = far; draw far first
+    for (const t of arr) {
+      const tp = Math.pow(t, 2.2);
+      const y = Math.floor(horizonY + (bottomY - horizonY) * tp);
+      const scale = Math.max(1, Math.floor(1 + tp * 2.5));
+      const bunnyH = 14 * scale;
+      const causewayHalfW = 12 + (130 - 12) * tp;
+      // Left side bunny
+      const lx = Math.floor(W / 2 - causewayHalfW - 10 * scale);
+      const rx = Math.floor(W / 2 + causewayHalfW - 2 * scale);
+      const usingThrowL = flashL && t > 0.7 && t < 0.95;
+      const usingThrowR = flashR && t > 0.7 && t < 0.95;
+      drawSprite(usingThrowL ? SPR_SIDE_BUNNY_THROW : SPR_SIDE_BUNNY, lx, y - bunnyH, scale, false);
+      drawSprite(usingThrowR ? SPR_SIDE_BUNNY_THROW : SPR_SIDE_BUNNY, rx, y - bunnyH, scale, true);
+    }
+  }
+
+  function drawEgg(e) {
+    const frame = EGG_FRAMES[Math.floor(e.rot) % EGG_FRAMES.length];
+    drawSprite(frame, Math.floor(e.x - 3), Math.floor(e.y - 4), 1, false);
+    // Motion trail
+    ctx.fillStyle = 'rgba(255,255,255,0.15)';
+    const dir = Math.sign(e.vx);
+    ctx.fillRect(Math.floor(e.x - dir * 4), Math.floor(e.y - 1), 4, 2);
+  }
+
+  function drawPlayer() {
+    const p = game.player;
+    let spr;
+    if (game.state === 'win' && game.endPhase === 0) {
+      // Running hard toward mouth — shrinks as he runs in
+      spr = p.frame === 0 ? SPR_PLAYER_RUN_A : SPR_PLAYER_RUN_B;
+      const t = game.winTimer / 1.5;
+      const scale = Math.max(0.4, 1.6 - t * 1.3);
+      const y = Math.floor(GROUND_Y - 20 * scale - t * 18);
+      const x = Math.floor(W / 2 - 7 * scale);
+      drawSprite(spr, x, y - (1 - scale) * 6, scale < 1 ? 1 : 1, false);
+      // fake scale via pixel redraw at scale 1 with vertical offset — good enough
+      return;
+    }
+    if (p.ducking) {
+      spr = SPR_PLAYER_DUCK;
+      drawSprite(spr, Math.floor(p.x - 7), Math.floor(p.y - 14), 1, false);
+    } else {
+      spr = p.frame === 0 ? SPR_PLAYER_RUN_A : SPR_PLAYER_RUN_B;
+      // Tiny body bob while running
+      const bob = p.onGround ? Math.sin(game.elapsed * 18) * 0.5 : 0;
+      drawSprite(spr, Math.floor(p.x - 7), Math.floor(p.y - 22 + bob), 1, false);
+    }
+    // Shadow
+    ctx.fillStyle = 'rgba(0,0,0,0.25)';
+    const sw = p.ducking ? 14 : 10;
+    ctx.fillRect(Math.floor(p.x - sw / 2), GROUND_Y, sw, 1);
+  }
+
+  function drawUI() {
+    // Progress bar (represents the causeway run)
+    ctx.fillStyle = '#00000088';
+    ctx.fillRect(8, 6, W - 16, 6);
+    ctx.fillStyle = '#ffd85a';
+    ctx.fillRect(9, 7, Math.floor((W - 18) * game.progress), 4);
+    // Little bunny marker
+    ctx.fillStyle = '#fefbf4';
+    const mx = 9 + Math.floor((W - 18) * game.progress);
+    ctx.fillRect(mx - 1, 5, 3, 2);
+    ctx.fillRect(mx, 3, 1, 2);
+    // Controls hint (fades after 5s)
+    if (game.elapsed < 5 && game.state === 'playing') {
+      const a = Math.min(1, (5 - game.elapsed) / 2);
+      ctx.globalAlpha = a;
+      drawText("↑ JUMP  ↓ DUCK", W / 2, 22, '#fff', true);
+      ctx.globalAlpha = 1;
+    }
+  }
+
+  function drawTitle() {
+    ctx.fillStyle = 'rgba(0,0,0,0.55)';
+    ctx.fillRect(0, 50, W, 110);
+    drawTextBig("BUNNY", W / 2, 74, '#ffd85a', true);
+    drawTextBig("CHALLENGE", W / 2, 100, '#ff8ab6', true);
+    drawText("a hare-raising easter dash", W / 2, 118, '#fff', true);
+    const blink = Math.floor(performance.now() / 500) % 2;
+    if (blink) drawText("press space or tap to start", W / 2, 140, '#ffe8a0', true);
+    drawText("↑ jump    ↓ duck", W / 2, 152, '#fff', true);
+  }
+
+  function drawEnding() {
+    if (game.endPhase === 0) {
+      // Nothing extra — player is running into mouth
+      return;
+    }
+    if (game.endPhase === 1) {
+      // Fade to black
+      const t = (game.winTimer - 1.5) / 1.0;
+      ctx.fillStyle = `rgba(0,0,0,${Math.min(1, t)})`;
+      ctx.fillRect(0, 0, W, H);
+      if (t > 0.4) drawText("*CRUNCH*", W / 2, H / 2, '#ffb4c6', true);
+      return;
+    }
+    // Reveal (phase 2)
+    drawReveal();
+  }
+
+  function drawReveal() {
+    // Background — soft studio pink
+    ctx.fillStyle = '#ffd9e2';
+    ctx.fillRect(0, 0, W, H);
+    // Floor
+    ctx.fillStyle = '#c48aa4';
+    ctx.fillRect(0, H - 30, W, 30);
+    ctx.fillStyle = '#a9698a';
+    ctx.fillRect(0, H - 30, W, 2);
+
+    // Giant chocolate bunny (what the "pyramid" really was)
+    drawGiantChocBunny(W / 2, H - 32);
+
+    // Our hero bunny next to it, happy and fat
+    drawHappyBunny(W * 0.24, H - 32);
+
+    // Text
+    const t = game.winTimer - 2.5;
+    if (t > 0.2) drawTextBig("AN INSIDE HOP!", W / 2, 24, '#5b2a2a', true);
+    if (t > 1.0) drawText("the temple was hollow.", W / 2, 44, '#5b2a2a', true);
+    if (t > 1.6) drawText("just like all the good ones.", W / 2, 56, '#5b2a2a', true);
+    if (t > 2.4) {
+      const blink = Math.floor(performance.now() / 500) % 2;
+      if (blink) drawText("HAPPY EASTER  —  press space", W / 2, H - 8, '#5b2a2a', true);
+    }
+  }
+
+  function drawGiantChocBunny(cx, baseY) {
+    cx = Math.floor(cx); baseY = Math.floor(baseY);
+    // Foil-wrapped chocolate bunny, with a bite taken out of the belly
+    // Body
+    const bodyW = 74, bodyH = 70;
+    const bx = cx - bodyW / 2, by = baseY - bodyH;
+    // Foil back (behind body) with shine highlights
+    ctx.fillStyle = PAL['f'];
+    ctx.fillRect(bx - 3, by - 2, bodyW + 6, bodyH + 2);
+    ctx.fillStyle = PAL['F'];
+    ctx.fillRect(bx - 2, by, bodyW + 4, bodyH);
+    // Chocolate body (front — "unwrapped" portion for visibility)
+    ctx.fillStyle = PAL['B'];
+    ctx.fillRect(bx + 4, by + 6, bodyW - 8, bodyH - 8);
+    ctx.fillStyle = PAL['b'];
+    ctx.fillRect(bx + 6, by + 8, bodyW - 14, 4); // top highlight
+    // Head
+    const headW = 44, headH = 40;
+    const hx = cx - headW / 2, hy = by - headH + 6;
+    ctx.fillStyle = PAL['f'];
+    ctx.fillRect(hx - 2, hy - 1, headW + 4, headH + 2);
+    ctx.fillStyle = PAL['F'];
+    ctx.fillRect(hx - 1, hy, headW + 2, headH);
+    ctx.fillStyle = PAL['B'];
+    ctx.fillRect(hx + 3, hy + 4, headW - 6, headH - 6);
+    ctx.fillStyle = PAL['b'];
+    ctx.fillRect(hx + 5, hy + 6, headW - 14, 3);
+    // Ears
+    ctx.fillStyle = PAL['f'];
+    ctx.fillRect(hx + 8, hy - 24, 9, 26);
+    ctx.fillRect(hx + headW - 17, hy - 24, 9, 26);
+    ctx.fillStyle = PAL['F'];
+    ctx.fillRect(hx + 9, hy - 23, 7, 24);
+    ctx.fillRect(hx + headW - 16, hy - 23, 7, 24);
+    ctx.fillStyle = PAL['B'];
+    ctx.fillRect(hx + 11, hy - 20, 3, 18);
+    ctx.fillRect(hx + headW - 14, hy - 20, 3, 18);
+    // Eye dots (X_X content eyes)
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(hx + 14, hy + 14, 4, 2);
+    ctx.fillRect(hx + headW - 18, hy + 14, 4, 2);
+    // Red ribbon around neck
+    ctx.fillStyle = PAL['R'];
+    ctx.fillRect(bx + 8, by + 2, bodyW - 16, 4);
+    ctx.fillStyle = '#c84a7a';
+    ctx.fillRect(bx + 8, by + 5, bodyW - 16, 1);
+    // Bow
+    ctx.fillStyle = PAL['R'];
+    ctx.fillRect(cx - 6, by - 2, 12, 8);
+    ctx.fillRect(cx - 2, by, 4, 4);
+
+    // HUGE BITE taken out of belly — jagged arc of hollow darkness
+    ctx.fillStyle = '#1a0e0a';
+    const bite = [
+      [-14,  8], [-12, 4], [-8, 2], [-2, 0], [4, 1], [10, 3], [14, 7],
+      [14, 14], [12, 20], [6, 24], [0, 26], [-6, 24], [-12, 20], [-14, 14]
+    ];
+    ctx.beginPath();
+    for (let i = 0; i < bite.length; i++) {
+      const x = cx + bite[i][0];
+      const y = by + 28 + bite[i][1];
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    }
+    ctx.closePath(); ctx.fill();
+    // Hollow inside — show back of shell as thinner brown
+    ctx.fillStyle = '#3a1f10';
+    ctx.fillRect(cx - 10, by + 34, 20, 12);
+    // Teeth marks around bite edge
+    ctx.fillStyle = '#2a160b';
+    for (let i = -12; i <= 12; i += 4) {
+      ctx.fillRect(cx + i, by + 30, 2, 2);
+      ctx.fillRect(cx + i, by + 48, 2, 2);
+    }
+    // Chocolate shards on the floor
+    ctx.fillStyle = PAL['B'];
+    for (let i = 0; i < 8; i++) {
+      const sx = cx - 30 + i * 8;
+      const sy = baseY - 2 - (i % 2) * 2;
+      ctx.fillRect(sx, sy, 4, 3);
+      ctx.fillStyle = PAL['b']; ctx.fillRect(sx + 1, sy, 2, 1);
+      ctx.fillStyle = PAL['B'];
+    }
+    // Foil crumples around feet
+    ctx.fillStyle = PAL['F'];
+    ctx.fillRect(cx - 34, baseY - 3, 6, 3);
+    ctx.fillRect(cx + 26, baseY - 3, 8, 3);
+  }
+
+  function drawHappyBunny(cx, baseY) {
+    cx = Math.floor(cx); baseY = Math.floor(baseY);
+    // Chubby bunny with bulging cheeks and satisfied eyes, facing right
+    // Body
+    const bw = 26, bh = 26;
+    const bx = cx - bw / 2, by = baseY - bh;
+    ctx.fillStyle = PAL['W']; ctx.fillRect(bx, by, bw, bh);
+    ctx.fillStyle = PAL['C']; ctx.fillRect(bx + bw - 3, by + 2, 3, bh - 4);
+    // Head
+    const hw = 20, hh = 18;
+    const hx = cx - hw / 2, hy = by - hh + 4;
+    ctx.fillStyle = PAL['W']; ctx.fillRect(hx, hy, hw, hh);
+    ctx.fillStyle = PAL['C']; ctx.fillRect(hx + hw - 3, hy + 2, 3, hh - 4);
+    // Ears (drooping a bit from satisfaction)
+    ctx.fillStyle = PAL['W'];
+    ctx.fillRect(hx + 3, hy - 10, 4, 12);
+    ctx.fillRect(hx + hw - 7, hy - 10, 4, 12);
+    ctx.fillStyle = PAL['P'];
+    ctx.fillRect(hx + 4, hy - 8, 2, 9);
+    ctx.fillRect(hx + hw - 6, hy - 8, 2, 9);
+    // Closed-eye smile (^ ^)
+    ctx.fillStyle = PAL['K'];
+    ctx.fillRect(hx + 4, hy + 7, 1, 1); ctx.fillRect(hx + 5, hy + 6, 1, 1); ctx.fillRect(hx + 6, hy + 7, 1, 1);
+    ctx.fillRect(hx + 13, hy + 7, 1, 1); ctx.fillRect(hx + 14, hy + 6, 1, 1); ctx.fillRect(hx + 15, hy + 7, 1, 1);
+    // Bulging cheeks
+    ctx.fillStyle = PAL['C'];
+    ctx.fillRect(hx - 2, hy + 9, 3, 4);
+    ctx.fillRect(hx + hw - 1, hy + 9, 3, 4);
+    // Little smile mouth (chocolate smudge)
+    ctx.fillStyle = PAL['B'];
+    ctx.fillRect(hx + 8, hy + 12, 4, 2);
+    ctx.fillRect(hx + 7, hy + 14, 6, 1);
+    // Big round tummy
+    ctx.fillStyle = PAL['C'];
+    ctx.fillRect(bx + 3, by + 10, bw - 6, bh - 14);
+    // Chocolate smudge on tummy
+    ctx.fillStyle = PAL['B'];
+    ctx.fillRect(bx + 8, by + 14, 4, 2);
+    ctx.fillRect(bx + 11, by + 13, 2, 1);
+    // Feet
+    ctx.fillStyle = PAL['N'];
+    ctx.fillRect(bx + 3, baseY - 2, 6, 2);
+    ctx.fillRect(bx + bw - 9, baseY - 2, 6, 2);
+    // Held piece of chocolate
+    ctx.fillStyle = PAL['B'];
+    ctx.fillRect(cx + 10, baseY - 10, 6, 5);
+    ctx.fillStyle = PAL['b'];
+    ctx.fillRect(cx + 11, baseY - 10, 4, 1);
+  }
+
+  // Simple pixel text using 4x6 font
+  const FONT = {
+    'A': ['.##.','#..#','####','#..#','#..#','....'],
+    'B': ['###.','#..#','###.','#..#','###.','....'],
+    'C': ['.###','#...','#...','#...','.###','....'],
+    'D': ['###.','#..#','#..#','#..#','###.','....'],
+    'E': ['####','#...','###.','#...','####','....'],
+    'F': ['####','#...','###.','#...','#...','....'],
+    'G': ['.###','#...','#.##','#..#','.###','....'],
+    'H': ['#..#','#..#','####','#..#','#..#','....'],
+    'I': ['###.','.#..','.#..','.#..','###.','....'],
+    'J': ['..##','...#','...#','#..#','.##.','....'],
+    'K': ['#..#','#.#.','##..','#.#.','#..#','....'],
+    'L': ['#...','#...','#...','#...','####','....'],
+    'M': ['#..#','####','####','#..#','#..#','....'],
+    'N': ['#..#','##.#','####','#.##','#..#','....'],
+    'O': ['.##.','#..#','#..#','#..#','.##.','....'],
+    'P': ['###.','#..#','###.','#...','#...','....'],
+    'Q': ['.##.','#..#','#..#','#.##','.###','....'],
+    'R': ['###.','#..#','###.','#.#.','#..#','....'],
+    'S': ['.###','#...','.##.','...#','###.','....'],
+    'T': ['####','.#..','.#..','.#..','.#..','....'],
+    'U': ['#..#','#..#','#..#','#..#','.##.','....'],
+    'V': ['#..#','#..#','#..#','.##.','.##.','....'],
+    'W': ['#..#','#..#','####','####','#..#','....'],
+    'X': ['#..#','.##.','.##.','#..#','#..#','....'],
+    'Y': ['#..#','#..#','.##.','.#..','.#..','....'],
+    'Z': ['####','...#','.##.','#...','####','....'],
+    '0': ['.##.','#..#','#..#','#..#','.##.','....'],
+    '1': ['.#..','##..','.#..','.#..','###.','....'],
+    '2': ['.##.','#..#','..#.','.#..','####','....'],
+    '3': ['###.','...#','.##.','...#','###.','....'],
+    '4': ['#..#','#..#','####','...#','...#','....'],
+    '5': ['####','#...','###.','...#','###.','....'],
+    '6': ['.###','#...','###.','#..#','.##.','....'],
+    '7': ['####','...#','..#.','.#..','.#..','....'],
+    '8': ['.##.','#..#','.##.','#..#','.##.','....'],
+    '9': ['.##.','#..#','.###','...#','###.','....'],
+    '!': ['.#..','.#..','.#..','....','.#..','....'],
+    '?': ['.##.','#..#','..#.','....','.#..','....'],
+    '.': ['....','....','....','....','.#..','....'],
+    ',': ['....','....','....','.#..','##..','....'],
+    "'": ['.#..','.#..','....','....','....','....'],
+    '-': ['....','....','####','....','....','....'],
+    ':': ['....','.#..','....','.#..','....','....'],
+    ' ': ['....','....','....','....','....','....'],
+    '↑': ['.#..','###.','#.#.','.#..','.#..','....'],
+    '↓': ['.#..','.#..','#.#.','###.','.#..','....'],
+    '—': ['....','....','####','....','....','....'],
+  };
+  function drawText(str, x, y, color, center) {
+    const s = str.toUpperCase();
+    const cw = 4, gap = 1;
+    const totalW = s.length * (cw + gap) - gap;
+    let startX = center ? Math.floor(x - totalW / 2) : Math.floor(x);
+    startX = Math.floor(startX);
+    y = Math.floor(y);
+    ctx.fillStyle = color;
+    for (let i = 0; i < s.length; i++) {
+      const glyph = FONT[s[i]] || FONT[' '];
+      for (let r = 0; r < 6; r++) {
+        const row = glyph[r];
+        for (let c = 0; c < 4; c++) {
+          if (row[c] === '#') ctx.fillRect(startX + c, y + r, 1, 1);
+        }
+      }
+      startX += cw + gap;
+    }
+  }
+  function drawTextBig(str, x, y, color, center) {
+    const s = str.toUpperCase();
+    const cw = 4, gap = 1, scale = 2;
+    const totalW = s.length * (cw + gap) * scale - gap * scale;
+    let startX = center ? Math.floor(x - totalW / 2) : Math.floor(x);
+    y = Math.floor(y);
+    ctx.fillStyle = color;
+    for (let i = 0; i < s.length; i++) {
+      const glyph = FONT[s[i]] || FONT[' '];
+      for (let r = 0; r < 6; r++) {
+        const row = glyph[r];
+        for (let c = 0; c < 4; c++) {
+          if (row[c] === '#') ctx.fillRect(startX + c * scale, y + r * scale, scale, scale);
+        }
+      }
+      startX += (cw + gap) * scale;
+    }
+  }
+
+  // ---------- LOOP ----------
+  let last = performance.now();
+  function loop(now) {
+    const dt = Math.min(0.05, (now - last) / 1000);
+    last = now;
+    update(dt);
+    render();
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
