@@ -216,7 +216,12 @@
         if (ch === '.' || !PAL[ch]) continue;
         ctx.fillStyle = PAL[ch];
         const cx = flip ? (w - 1 - c) : c;
-        ctx.fillRect(Math.floor(x + cx * scale), Math.floor(y + r * scale), scale, scale);
+        // Use next-pixel boundary so fractional scales leave no gaps / overlaps
+        const px  = Math.floor(x + cx * scale);
+        const py  = Math.floor(y + r  * scale);
+        const px2 = Math.floor(x + (cx + 1) * scale);
+        const py2 = Math.floor(y + (r  + 1) * scale);
+        ctx.fillRect(px, py, Math.max(1, px2 - px), Math.max(1, py2 - py));
       }
     }
   }
@@ -285,37 +290,44 @@
 
   // Enemy bunny (side profile, sitting, holding egg) — facing right
   // We'll flip for left side
+  // Enemy bunny facing right (flipped for right side of causeway)
+  // 13 wide × 16 tall — now with tail, eye, nose, mouth, belly shading
   const SPR_SIDE_BUNNY = [
-    "..WW........",
-    ".WPW........",
-    ".WPW........",
-    ".WWWWWW.....",
-    "WWWWWWW.....",
-    "WWWWWWWW....",
-    "WWWWWWWWW...",
-    "WWWWWWWWBBB.",
-    "WWWWWWWWBbB.",
-    "WWWWWWWWBBB.",
-    "WWWWWWWWW...",
-    "WWWWWWWW....",
-    "WWWWWWW.....",
-    "NN...NN.....",
+    "....WWW......",
+    "....WPW......",
+    "....WPW......",
+    "....WPW......",
+    "...WWWWW.....",
+    "..WWWWEWW....",
+    ".WWWCWWWWW...",
+    ".WWWWWWWWPP..",
+    ".WWWWWWWWK...",
+    "WWWWWWWWW....",
+    "TTWWWWWWWBBB.",
+    "TTWWWWWWWBbB.",
+    ".WWWWWWWWBBB.",
+    ".WCWWWWWWW...",
+    "..WW...WW....",
+    "..NN...NN....",
   ];
+  // Throw frame: egg raised behind head (cocked to throw)
   const SPR_SIDE_BUNNY_THROW = [
-    "..WW........",
-    ".WPW..BBB...",
-    ".WPW..BbB...",
-    ".WWWWWBBB...",
-    "WWWWWWW.....",
-    "WWWWWWWW....",
-    "WWWWWWWWW...",
-    "WWWWWWWWW...",
-    "WWWWWWWW....",
-    "WWWWWWWW....",
-    "WWWWWWWW....",
-    "WWWWWWW.....",
-    "WWWWWWW.....",
-    "NN...NN.....",
+    "..BBBWWW.....",
+    "..BbBWPW.....",
+    "..BBBWPW.....",
+    "....WPW......",
+    "...WWWWW.....",
+    "..WWWWEWW....",
+    ".WWWCWWWWW...",
+    ".WWWWWWWWPP..",
+    ".WWWWWWWWK...",
+    "WWWWWWWWW....",
+    "TTWWWWWWW....",
+    "TTWWWWWWW....",
+    ".WWWWWWWW....",
+    ".WCWWWWWWW...",
+    "..WW...WW....",
+    "..NN...NN....",
   ];
 
   // Chocolate egg (rotating): design a few orientations
@@ -439,7 +451,7 @@
 
     // Jump
     if (keys['ArrowUp'] && p.onGround && !p.ducking) {
-      p.vy = -240;
+      p.vy = -160;
       p.onGround = false;
       sfxJump();
     }
@@ -766,30 +778,33 @@
   function drawSideBunnies() {
     const horizonY = Math.floor(H * 0.56);
     const bottomY = H;
-    const slots = 10;
-    const phase = (game.scroll * 0.008) % 1;
+    const slots = 7;
+    // u advances continuously; each slot's t = (u + i/slots) % 1, so bunnies
+    // actually travel from horizon (t≈0) to viewer (t→1) and wrap.
+    const u = (game.scroll * 0.0018) % 1;
     const flashL = game.throwFlashes.find(f => f.side === 'L');
     const flashR = game.throwFlashes.find(f => f.side === 'R');
 
     // Draw from farthest to nearest
     const arr = [];
     for (let i = 0; i < slots; i++) {
-      const t = ((i + phase) / slots);
+      const t = (u + i / slots) % 1;
       if (t < 0.04) continue;
       arr.push(t);
     }
     arr.sort((a, b) => a - b); // small t = far; draw far first
     for (const t of arr) {
       const tp = Math.pow(t, 2.2);
-      const y = Math.floor(horizonY + (bottomY - horizonY) * tp);
-      const scale = Math.max(1, Math.floor(1 + tp * 2.5));
-      const bunnyH = 14 * scale;
+      const y = horizonY + (bottomY - horizonY) * tp;
+      // Smooth fractional scale — no integer snapping
+      const scale = 0.55 + tp * 3.4;
+      const bunnyH = 16 * scale;
       const causewayHalfW = 12 + (130 - 12) * tp;
-      // Left side bunny
-      const lx = Math.floor(W / 2 - causewayHalfW - 10 * scale);
-      const rx = Math.floor(W / 2 + causewayHalfW - 2 * scale);
-      const usingThrowL = flashL && t > 0.7 && t < 0.95;
-      const usingThrowR = flashR && t > 0.7 && t < 0.95;
+      // Left side bunny (facing right, snout toward causeway)
+      const lx = W / 2 - causewayHalfW - 11 * scale;
+      const rx = W / 2 + causewayHalfW - 1 * scale;
+      const usingThrowL = flashL && t > 0.72 && t < 0.95;
+      const usingThrowR = flashR && t > 0.72 && t < 0.95;
       drawSprite(usingThrowL ? SPR_SIDE_BUNNY_THROW : SPR_SIDE_BUNNY, lx, y - bunnyH, scale, false);
       drawSprite(usingThrowR ? SPR_SIDE_BUNNY_THROW : SPR_SIDE_BUNNY, rx, y - bunnyH, scale, true);
     }
